@@ -2,9 +2,11 @@ import datetime
 import enum
 import json
 import logging
+import os
 import random
 import re
 import string
+from urllib.parse import quote
 import pandas as pd
 from websocket import create_connection
 import requests
@@ -47,27 +49,49 @@ class OhlcDatafeed:
     Allows authentication and retrieval of historical data.
     """
     __sign_in_url = 'https://www.tradingview.com/accounts/signin/'
-    __search_url = 'https://symbol-search.tradingview.com/symbol_search/?text={}&hl=1&exchange={}&lang=en&type=&domain=production'
-    __ws_headers = json.dumps({"Origin": "https://data.tradingview.com"})
-    __signin_headers = {'Referer': 'https://www.tradingview.com'}
-    __ws_timeout = 5
+    __search_url = 'https://symbol-search.tradingview.com/symbol_search/v3/?text={}&hl=1&exchange={}&lang=en&search_type=undefined&domain=production'
+    __user_agent = (
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) '
+        'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+    )
+    __ws_headers = {
+        "Origin": "https://www.tradingview.com",
+        "User-Agent": __user_agent,
+    }
+    __http_headers = {
+        "Origin": "https://www.tradingview.com",
+        "Referer": "https://www.tradingview.com/",
+        "User-Agent": __user_agent,
+    }
+    __signin_headers = {
+        'Referer': 'https://www.tradingview.com',
+        'User-Agent': __user_agent,
+    }
+    __ws_timeout = 10
 
     def __init__(
         self,
         username: str = None,
         password: str = None,
+        auth_token: str = None,
     ) -> None:
         """Create OhlcDatafeed object
 
         Args:
             username (str, optional): tradingview username. Defaults to None.
             password (str, optional): tradingview password. Defaults to None.
+            auth_token (str, optional): tradingview auth token or sessionid. Defaults to None.
         """
 
         self.ws_debug = False
 
         # Authenticate and get token
-        self.token = self.__auth(username, password)
+        if auth_token:
+            self.token = auth_token
+        elif username is None and password is None and os.environ.get("TV_AUTH_TOKEN"):
+            self.token = os.environ.get("TV_AUTH_TOKEN")
+        else:
+            self.token = self.__auth(username, password)
 
         if self.token is None:
             self.token = "unauthorized_user_token"
@@ -98,8 +122,15 @@ class OhlcDatafeed:
                     "remember": "on"}
             try:
                 response = requests.post(
-                    url=self.__sign_in_url, data=data, headers=self.__signin_headers)
-                token = response.json()['user']['auth_token']
+                    url=self.__sign_in_url, data=data, headers=self.__signin_headers, timeout=10)
+                resp_json = response.json()
+                if 'user' in resp_json and 'auth_token' in resp_json['user']:
+                    token = resp_json['user']['auth_token']
+                else:
+                    logger.error(
+                        f"signin failed (TradingView may require reCAPTCHA; pass auth_token or set TV_AUTH_TOKEN): {resp_json}"
+                    )
+                    token = None
             except Exception as e:
                 logger.error(f'error while signin: {e}')
                 token = None
@@ -111,8 +142,12 @@ class OhlcDatafeed:
         Create a websocket connection to TradingView data server.
         """
         logging.debug("creating websocket connection")
+        self.session = self.__generate_session()
+        self.chart_session = self.__generate_chart_session()
         self.ws = create_connection(
-            "wss://data.tradingview.com/socket.io/websocket", headers=self.__ws_headers, timeout=self.__ws_timeout
+            "wss://data.tradingview.com/socket.io/websocket",
+            header=self.__ws_headers,
+            timeout=self.__ws_timeout,
         )
 
     @staticmethod
@@ -330,72 +365,84 @@ class OhlcDatafeed:
 
         self.__create_connection()
 
-        # Send authentication and session creation messages
-        self.__send_message("set_auth_token", [self.token])
-        self.__send_message("chart_create_session", [self.chart_session, ""])
-        self.__send_message("quote_create_session", [self.session])
-        
-        # Request quote fields
-        self.__send_message(
-            "quote_set_fields",
-            [
-                self.session,
-                "ch", "chp", "current_session", "description", "local_description",
-                "language", "exchange", "fractional", "is_tradable", "lp",
-                "lp_time", "minmov", "minmove2", "original_name", "pricescale",
-                "pro_name", "short_name", "type", "update_mode", "volume",
-                "currency_code", "rchp", "rtc",
-            ],
-        )
-
-        # Add symbols to session
-        self.__send_message(
-            "quote_add_symbols", [self.session, symbol,
-                                  {"flags": ["force_permission"]}]
-        )
-        self.__send_message("quote_fast_symbols", [self.session, symbol])
-
-        # Resolve symbol with appropriate session type (regular vs extended)
-        session_type = "extended" if extended_session else "regular"
-        symbol_json = f'{{"symbol":"{symbol}","adjustment":"splits","session":"{session_type}"}}'
-        
-        self.__send_message(
-            "resolve_symbol",
-            [
-                self.chart_session,
-                "symbol_1",
-                symbol_json,
-            ],
-        )
-        
-        # Create series request
-        self.__send_message(
-            "create_series",
-            [self.chart_session, "s1", "s1", "symbol_1", interval, n_bars],
-        )
-        self.__send_message("switch_timezone", [
-                            self.chart_session, "exchange"])
-
-        # Receive data loop
         raw_data_params = []
-        
-        logger.debug(f"getting data for {symbol}...")
-        
-        while True:
-            try:
-                result = self.ws.recv()
-                raw_data_params.append(result)
-            except Exception as e:
-                logger.error(e)
-                break
+        try:
+            # Send authentication and session creation messages
+            self.__send_message("set_auth_token", [self.token])
+            self.__send_message("chart_create_session", [self.chart_session, ""])
+            self.__send_message("quote_create_session", [self.session])
 
-            if "series_completed" in result:
-                break
+            # Request quote fields
+            self.__send_message(
+                "quote_set_fields",
+                [
+                    self.session,
+                    "ch", "chp", "current_session", "description", "local_description",
+                    "language", "exchange", "fractional", "is_tradable", "lp",
+                    "lp_time", "minmov", "minmove2", "original_name", "pricescale",
+                    "pro_name", "short_name", "type", "update_mode", "volume",
+                    "currency_code", "rchp", "rtc",
+                ],
+            )
+
+            # Add symbols to session
+            self.__send_message(
+                "quote_add_symbols", [self.session, symbol]
+            )
+            self.__send_message("quote_fast_symbols", [self.session, symbol])
+
+            # Resolve symbol with appropriate session type (regular vs extended)
+            session_type = "extended" if extended_session else "regular"
+            symbol_json = f'={{"symbol":"{symbol}","adjustment":"splits","session":"{session_type}"}}'
+
+            self.__send_message(
+                "resolve_symbol",
+                [
+                    self.chart_session,
+                    "symbol_1",
+                    symbol_json,
+                ],
+            )
+
+            # Create series request
+            self.__send_message(
+                "create_series",
+                [self.chart_session, "s1", "s1", "symbol_1", interval, n_bars],
+            )
+            self.__send_message("switch_timezone", [
+                                self.chart_session, "exchange"])
+
+            # Receive data loop
+            logger.debug(f"getting data for {symbol}...")
+
+            while True:
+                try:
+                    result = self.ws.recv()
+                    if not result:
+                        break
+                    # Echo TradingView heartbeat frames to keep connection alive
+                    if "~h~" in result and re.fullmatch(r"(?:~m~\d+~m~~h~\d+)+", result):
+                        self.ws.send(result)
+                        continue
+                    raw_data_params.append(result)
+                except Exception as e:
+                    logger.error(e)
+                    break
+
+                if "series_completed" in result or "symbol_error" in result or "series_error" in result:
+                    break
+        finally:
+            if self.ws is not None:
+                try:
+                    self.ws.close()
+                except Exception:
+                    pass
+                self.ws = None
 
         # Join all received parts for processing
         # Use join instead of string concatenation in loop for performance
         raw_data = "\n".join(raw_data_params)
-        
+
         return self.__create_df(raw_data, symbol)
 
     def search_symbol(self, text: str, exchange: str = ''):
@@ -409,17 +456,20 @@ class OhlcDatafeed:
         Returns:
             list: List of matching symbol dictionaries.
         """
-        # use f-string for formatting
-        url = self.__search_url.format(text, exchange)
+        url = self.__search_url.format(quote(text), quote(exchange))
 
         symbols_list = []
         try:
-            resp = requests.get(url)
-            
+            resp = requests.get(url, headers=self.__http_headers, timeout=10)
+            resp.raise_for_status()
+
             # Clean response text and parse JSON
-            # Chained replace calls are fine here, no need for major optimization on small string
             cleaned_text = resp.text.replace('</em>', '').replace('<em>', '')
-            symbols_list = json.loads(cleaned_text)
+            parsed = json.loads(cleaned_text)
+            if isinstance(parsed, dict):
+                symbols_list = parsed.get("symbols", [])
+            elif isinstance(parsed, list):
+                symbols_list = parsed
         except Exception as e:
             logger.error(e)
 
