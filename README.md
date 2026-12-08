@@ -2,19 +2,49 @@
 
 # **OhlcDatafeed**
 
-A simple TradingView historical Data Downloader. Ohlcdatafeed allows downloading upto 5000 bars on any of the supported timeframe.
+[![TradingView Healthcheck](https://github.com/247joseph/ohlcdatafeed/actions/workflows/healthcheck.yml/badge.svg)](https://github.com/247joseph/ohlcdatafeed/actions/workflows/healthcheck.yml)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/247joseph/ohlcdatafeed/blob/main/tv.ipynb)
 
-A simple TradingView historical Data Downloader. Ohlcdatafeed allows downloading upto 5000 bars on any of the supported timeframe.
+**A working TradingView historical and live OHLCV data downloader in Python — drop-in replacement for broken `tvDatafeed` setups.**
+
+### What's Fixed for Recent TradingView Updates
+* **WebSocket Protocol (`get_hist`):** Updated `quote_add_symbols` and `resolve_symbol` (`=` prefix), fixed `Origin`/`User-Agent` handshake headers, and added heartbeat (`~h~`) handling.
+* **Symbol Search (`search_symbol`):** Migrated to TradingView's `/symbol_search/v3/` endpoint with required headers to avoid `403 Forbidden`.
+* **reCAPTCHA Login Workaround:** Added `auth_token` parameter and `TV_AUTH_TOKEN` environment variable support so you can pass your browser `sessionid` cookie directly when password login triggers reCAPTCHA.
 
 ## Installation
 
-This module can be installed from github repo
+Install directly from GitHub:
 
 ```sh
-pip install --upgrade --no-cache-dir ohlcdatafeed
+pip install --upgrade --no-cache-dir git+https://github.com/247joseph/ohlcdatafeed.git
 ```
 
+## Quickstart
 
+```python
+from ohlcDatafeed import OhlcDatafeed, Interval
+
+# Anonymous (nologin) mode
+tv = OhlcDatafeed()
+
+# Fetch daily OHLCV bars for BANKNIFTY or AAPL
+df = tv.get_hist(symbol='BANKNIFTY', exchange='NSE', interval=Interval.in_daily, n_bars=5000)
+print(df.tail())
+```
+
+### Exporting to Google Sheets (`gspread`)
+
+Convert the `datetime` column to string before passing to `gspread`:
+
+```python
+ohlc_tv.update(
+    range_name='G2',
+    values=tv.get_hist(symbol='BANKNIFTY', exchange='NSE', interval=Interval.in_daily, n_bars=10000)
+    .assign(datetime=lambda d: d['datetime'].astype(str))
+    .values.tolist(),
+)
+```
 
 ---
 
@@ -24,15 +54,17 @@ Version 2.0.0 is a major release and is not backward compatible. make sure you u
 
 ## Usage
 
-Import the packages and initialize with your tradingview username and password.
+Import the packages and initialize with your TradingView `auth_token` (recommended if credential login triggers reCAPTCHA), or username/password:
 
 ```python
 from ohlcDatafeed import OhlcDatafeed, Interval
 
-username = 'YourTradingViewUsername'
-password = 'YourTradingViewPassword'
+# Option 1: Using sessionid / auth_token (recommended)
+tv = OhlcDatafeed(auth_token='YOUR_SESSION_ID_COOKIE')
+# Or set environment variable TV_AUTH_TOKEN and call OhlcDatafeed()
 
-tv = OhlcDatafeed(username, password)
+# Option 2: Using username and password
+tv = OhlcDatafeed('YourTradingViewUsername', 'YourTradingViewPassword')
 ```
 
 You may use without logging in, but in some cases tradingview may limit the symbols and some symbols might not be available.

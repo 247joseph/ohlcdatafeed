@@ -1,0 +1,39 @@
+name: TradingView Healthcheck
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+jobs:
+  smoke-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install package
+        run: pip install .
+
+      - name: Verify symbol search and historical OHLCV fetch
+        run: |
+          python -c "
+          from ohlcDatafeed import OhlcDatafeed, Interval
+
+          tv = OhlcDatafeed()
+          results = tv.search_symbol('AAPL', 'NASDAQ')
+          assert len(results) > 0, f'Expected search results, got {results}'
+
+          df = tv.get_hist(symbol='AAPL', exchange='NASDAQ', interval=Interval.in_daily, n_bars=5)
+          assert df is not None and len(df) == 5, f'Unexpected DataFrame: {df}'
+          assert list(df.columns) == ['symbol', 'datetime', 'open', 'high', 'low', 'close', 'volume']
+          print('Smoke test passed:', df.tail(2))
+          "
